@@ -177,7 +177,7 @@
             }
 
             return s
-                .Split(' ')
+                .Split(' ').AsEnumerable()
                 .Reverse().Take(2).Reverse()
                 .Select(fileName => Regex.Replace(fileName, @"^(a|b)\/", string.Empty)).ToArray();
         }
