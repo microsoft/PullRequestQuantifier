@@ -1,4 +1,4 @@
-﻿namespace PullRequestQuantifier.GitHub.Client.Controllers
+namespace PullRequestQuantifier.GitHub.Client.Controllers
 {
     using System;
     using System.IO;
@@ -20,6 +20,7 @@
     public class GitHubWebhookController : ControllerBase
     {
         private const string PayloadUrlKeyName = "html_url";
+        private const string SignaturePrefix = "sha256=";
         private readonly GitHubAppFlavorSettings gitHubAppFlavorSettings;
         private readonly IAppTelemetry appTelemetry;
         private readonly IEventBus eventBus;
@@ -29,7 +30,6 @@
             IAppTelemetry appTelemetry,
             IEventBus eventBus)
         {
-            ArgumentCheck.ParameterIsNotNull(gitHubAppFlavorSettings, nameof(gitHubAppFlavorSettings));
             ArgumentCheck.ParameterIsNotNull(gitHubAppFlavorSettings, nameof(gitHubAppFlavorSettings));
             ArgumentCheck.ParameterIsNotNull(appTelemetry, nameof(appTelemetry));
 
@@ -46,6 +46,15 @@
             [FromHeader(Name = "X-Github-Delivery")] string deliveryId,
             [FromHeader(Name = "X-Hub-Signature-256")] string signature)
         {
+            if (string.IsNullOrEmpty(signature))
+            {
+                appTelemetry.RecordMetric(
+                    "GitHubWebhook-SignatureMissing",
+                    1,
+                    new[] { ("eventType", eventType), ("deliveryId", deliveryId) });
+                throw new UnauthorizedAccessException("The X-Hub-Signature-256 header is missing.");
+            }
+
             string content;
             using (var reader = new StreamReader(Request.Body))
             {
@@ -72,10 +81,22 @@
                 throw new UnauthorizedAccessException($"Payload url key name ({PayloadUrlKeyName}) is missing.");
             }
 
+            // The sender host comes from the (not yet authenticated) payload, so it is only used to pick
+            // the webhook secret after it has been matched against the explicitly configured GitHub hosts.
+            if (!gitHubAppFlavorSettings.TryGetConfiguredHost(senderHtmlUrl, out var dnsHost) ||
+                !gitHubAppFlavorSettings.TryGetAppSettings(dnsHost, out var gitHubAppSettings))
+            {
+                appTelemetry.RecordMetric(
+                    "GitHubWebhook-UnknownHost",
+                    1,
+                    dims);
+                throw new UnauthorizedAccessException("The webhook was sent from an unknown GitHub host.");
+            }
+
             if (!Authenticate(
                 signature,
                 content,
-                new Uri(senderHtmlUrl).DnsSafeHost))
+                gitHubAppSettings.WebhookSecret))
             {
                 appTelemetry.RecordMetric(
                     "GitHubWebhook-AuthFailure",
@@ -95,26 +116,45 @@
             return Ok();
         }
 
-        private bool Authenticate(
+        /// <summary>
+        /// Validates the X-Hub-Signature-256 header (HMAC-SHA256 of the request body keyed with the
+        /// webhook secret) using a constant-time comparison.
+        /// </summary>
+        private static bool Authenticate(
             string signature,
             string content,
-            string dnsHost)
+            string webhookSecret)
         {
-            var hashValue = ComputeHash(content, dnsHost);
-            return $"sha256={hashValue}".Equals(signature);
+            if (string.IsNullOrEmpty(signature) ||
+                string.IsNullOrEmpty(webhookSecret) ||
+                !signature.StartsWith(SignaturePrefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            byte[] expectedHash;
+            try
+            {
+                expectedHash = Convert.FromHexString(signature.Substring(SignaturePrefix.Length));
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+
+            var actualHash = ComputeHash(content, webhookSecret);
+            return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
         }
 
-        private string ComputeHash(
+        private static byte[] ComputeHash(
             string content,
-            string dnsHost)
+            string webhookSecret)
         {
-            var secretBytes = Encoding.UTF8.GetBytes(gitHubAppFlavorSettings[dnsHost].WebhookSecret);
+            var secretBytes = Encoding.UTF8.GetBytes(webhookSecret);
             var contentBytes = Encoding.UTF8.GetBytes(content);
 
             using var hmacSha256 = new HMACSHA256(secretBytes);
-            var contentHash = hmacSha256.ComputeHash(contentBytes);
-
-            return BitConverter.ToString(contentHash).Replace("-", string.Empty).ToLower();
+            return hmacSha256.ComputeHash(contentBytes);
         }
     }
 }
