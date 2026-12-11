@@ -5,10 +5,12 @@ namespace PullRequestQuantifier.Repository.Service.Events
     using System.IO;
     using System.IO.Abstractions;
     using System.Linq;
+    using System.Text.RegularExpressions;
     using System.Threading.Tasks;
     using CsvHelper;
     using LibGit2Sharp;
     using Microsoft.Extensions.Logging;
+    using Microsoft.Extensions.Options;
     using PullRequestQuantifier.Common.Azure.BlobStorage;
     using PullRequestQuantifier.Common.Azure.Telemetry;
     using PullRequestQuantifier.Common.Extensions;
@@ -19,19 +21,29 @@ namespace PullRequestQuantifier.Repository.Service.Events
 
     public class InstallationEventHandler : IGitHubEventHandler
     {
+        // GitHub account logins and repository names only contain ASCII letters, digits, '-', '_' and '.'.
+        private static readonly Regex GitHubNameRegex = new Regex(
+            "^[A-Za-z0-9._-]{1,100}$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant,
+            TimeSpan.FromSeconds(1));
+
         private readonly IAppTelemetry telemetry;
         private readonly ILogger<InstallationEventHandler> logger;
         private readonly IGitHubClientAdapterFactory gitHubClientAdapterFactory;
         private readonly IFileSystem fileSystem;
         private readonly IBlobStorage blobStorage;
+        private readonly GitHubAppFlavorSettings gitHubAppFlavorSettings;
 
         public InstallationEventHandler(
             IAppTelemetry telemetry,
             ILogger<InstallationEventHandler> logger,
             IGitHubClientAdapterFactory gitHubClientAdapterFactory,
             IFileSystem fileSystem,
-            IBlobStorage blobStorage)
+            IBlobStorage blobStorage,
+            IOptions<GitHubAppFlavorSettings> gitHubAppFlavorSettings)
         {
+            this.gitHubAppFlavorSettings = gitHubAppFlavorSettings?.Value
+                ?? throw new ArgumentNullException(nameof(gitHubAppFlavorSettings));
             this.telemetry = telemetry;
             this.logger = logger;
             this.gitHubClientAdapterFactory = gitHubClientAdapterFactory;
@@ -71,7 +83,23 @@ namespace PullRequestQuantifier.Repository.Service.Events
 
                 try
                 {
-                    var dnsSafeHost = new Uri(payload.Installation.HtmlUrl).DnsSafeHost;
+                    // Host, account and repository name all come from the webhook payload; only use them
+                    // to build outbound requests after validating them against configuration / GitHub naming rules,
+                    // so the installation token can never be sent to an arbitrary server.
+                    if (!gitHubAppFlavorSettings.TryGetConfiguredHost(payload.Installation.HtmlUrl, out var dnsSafeHost))
+                    {
+                        throw new InvalidOperationException(
+                            $"Installation {payload.Installation.Id} does not belong to a configured GitHub host.");
+                    }
+
+                    var accountLogin = payload.Installation.Account.Login;
+                    var repositoryName = payloadRepository.Name;
+                    if (!IsValidGitHubName(accountLogin) || !IsValidGitHubName(repositoryName))
+                    {
+                        throw new InvalidOperationException(
+                            $"Installation {payload.Installation.Id} contains an invalid account or repository name.");
+                    }
+
                     var gitHubClientAdapter =
                         await gitHubClientAdapterFactory.GetGitHubClientAdapterAsync(
                             payload.Installation.Id,
@@ -81,9 +109,13 @@ namespace PullRequestQuantifier.Repository.Service.Events
                         "Cloning repository {account}/{repository}",
                         payload.Installation.Account.Login,
                         payloadRepository.Name);
-                    Repository.Clone(
-                        $"https://x-access-token:{installationToken}@{dnsSafeHost}/{payload.Installation.Account.Login}/{payloadRepository.Name}.git",
-                        clonePath);
+                    var cloneUri = new UriBuilder(Uri.UriSchemeHttps, dnsSafeHost)
+                    {
+                        UserName = "x-access-token",
+                        Password = installationToken,
+                        Path = $"{Uri.EscapeDataString(accountLogin)}/{Uri.EscapeDataString(repositoryName)}.git"
+                    }.Uri;
+                    Repository.Clone(cloneUri.AbsoluteUri, clonePath);
 
                     await Tools.QuantifyRepositories.Program.Main(new[] { "-repoPath", clonePath });
 
@@ -138,6 +170,14 @@ namespace PullRequestQuantifier.Repository.Service.Events
                     fileSystem.DeleteDirectory(clonePath);
                 }
             }
+        }
+
+        private static bool IsValidGitHubName(string name)
+        {
+            return !string.IsNullOrEmpty(name) &&
+                name != "." &&
+                name != ".." &&
+                GitHubNameRegex.IsMatch(name);
         }
     }
 }
